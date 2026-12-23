@@ -43,7 +43,7 @@ public class RTPStreamer {
     private ScrcpyVideoDecoder scrcpyDecoder;
     private DatagramSocket socket;
     private DatagramSocket rtcpSocket;
-    private long rtpPackets, rtpOctets, videoFrames, lastReportNanos, lastPatPmtNanos, lastStatsLogNanos;
+    private long rtpPackets, rtpOctets, videoFrames, audioBlocks, nonSilentAudioBlocks, lastReportNanos, lastPatPmtNanos, lastStatsLogNanos;
     private Thread worker;
     private byte[] codecConfig;
 
@@ -192,14 +192,17 @@ public class RTPStreamer {
                 byte[] pcm = source != null ? source.nextAudioBlock()
                         : audioCapture == null ? new byte[PlaybackAudioCapture.BLOCK_BYTES] : audioCapture.nextBlock();
                 int pcmBytes = pcm.length;
+                int numAUs = pcmBytes / 320; // WFD 1.0 LPCM: 80 stereo 16-bit frames (320 bytes) per AU
                 int pesLength = 8 + 4 + pcmBytes;
                 audio.write(new byte[]{0, 0, 1, (byte) 0xbd, (byte) (pesLength >> 8), (byte) pesLength,
                         (byte) 0x80, (byte) 0x80, 5, (byte) (0x21 | ((audioPts >> 29) & 0x0e)),
                         (byte) (audioPts >> 22), (byte) (1 | ((audioPts >> 14) & 0xfe)),
                         (byte) (audioPts >> 7), (byte) (1 | ((audioPts << 1) & 0xfe)),
-                        (byte) (pcmBytes >> 8), (byte) pcmBytes, 0x31, 0x40});
+                        (byte) 0xa0, (byte) numAUs, 0x00, 0x11});
                 audio.write(pcm);
                 packetize(packets, PID_AUDIO, audio.toByteArray(), false, audioPts);
+                audioBlocks++;
+                if (hasNonZeroSample(pcm)) nonSilentAudioBlocks++;
                 nextAudioUs += 10_000;
             }
         }
@@ -218,13 +221,20 @@ public class RTPStreamer {
         videoFrames++;
         if (videoFrames == 1 || now - lastStatsLogNanos >= 5_000_000_000L) {
             Log.i(TAG, "Sent " + videoFrames + " video frames (" + rtpPackets + " RTP packets, "
-                    + rtpOctets + " bytes)");
+                    + rtpOctets + " bytes, audioBlocks=" + audioBlocks + ", nonSilent=" + nonSilentAudioBlocks + ")");
             lastStatsLogNanos = now;
         }
         if (now - lastReportNanos >= 5_000_000_000L) {
             sendSenderReport(dest, pts);
             lastReportNanos = now;
         }
+    }
+
+    private static boolean hasNonZeroSample(byte[] pcm) {
+        for (int i = 0; i < pcm.length; i += 8) {
+            if (pcm[i] != 0 || (i + 1 < pcm.length && pcm[i + 1] != 0)) return true;
+        }
+        return false;
     }
 
     private void emitPat(ByteArrayOutputStream out) throws Exception {
